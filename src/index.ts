@@ -67,6 +67,58 @@ interface PositionTrack {
   time: number
 }
 
+// One row of the server's GNSS sensor configuration, as the Signal K v2
+// sensors API (/signalk/v2/api/vessels/self/sensors/gnss) serves it.
+interface GnssSensor {
+  sensorId: string
+  $source: string
+  fromBow: number | null
+  fromCenter: number | null
+}
+
+type GnssCorrectionMode = 'off' | 'replace' | 'both'
+
+// Where the GPS antenna is on the hull, in metres: fromBow aft of the bow,
+// fromCenter to starboard of the centerline (negative to port).
+interface GpsOffset {
+  fromBow: number
+  fromCenter: number
+}
+
+// The GNSS sensor configuration, as app.sensors.getGnssConfiguration()
+// gives it.
+interface GnssConfiguration {
+  correction: GnssCorrectionMode
+  sensors: GnssSensor[]
+  status?: { active: boolean }
+}
+
+// The plugin Sensors API (app.sensors) and, for servers without it, the
+// internals behind the sensors REST API. Declared here, and every part
+// optional, so the plugin builds against server-api versions without
+// app.sensors and runs on servers without the sensors API.
+interface SensorsServerApp {
+  sensors?: {
+    getGnssConfiguration?: () => GnssConfiguration
+  }
+  config?: {
+    settings?: {
+      gnssSensors?: GnssSensor[]
+      gnssCorrection?: GnssCorrectionMode
+    }
+  }
+  gnssOffsetCorrector?: {
+    getStatus?: () => { active: boolean }
+  }
+  deltaCache?: {
+    canonicaliseSourceRef?: (ref: string) => string
+  }
+}
+
+// $source suffix the server gives positions it corrected to the vessel
+// reference point (the centre of the hull) in 'both' mode.
+const CCRP_SOURCE_SUFFIX = '.ccrp'
+
 const startingNotification = 'notifications.navigation.anchoring.started'
 const endedNotification = 'notifications.navigation.anchoring.ended'
 
@@ -1054,9 +1106,7 @@ const load = function (app: PluginServerApp): Plugin {
       }
     }
 
-    const gps_dist = app.getSelfPath('sensors.gps.fromBow.value') as
-      | number
-      | undefined
+    const gps_dist = getGpsDistanceFromBow()
     if (gps_dist !== undefined) {
       maxRadius += gps_dist
     }
@@ -1145,9 +1195,7 @@ const load = function (app: PluginServerApp): Plugin {
     app.debug('heading: ' + heading)
     app.debug('maxRadius: ' + maxRadius)
 
-    const gps_dist = app.getSelfPath('sensors.gps.fromBow.value') as
-      | number
-      | undefined
+    const gps_dist = getGpsDistanceFromBow()
     if (gps_dist !== undefined) {
       maxRadius += gps_dist
     }
@@ -1159,7 +1207,13 @@ const load = function (app: PluginServerApp): Plugin {
       maxRadius += fudge
     }
 
-    const newposition = calcPositionFrom(position, heading, curRadius)
+    // The anchor is the rode's reach ahead of the bow.
+    const rodeRadius = gps_dist !== undefined ? curRadius - gps_dist : curRadius
+    const newposition = calcPositionFrom(
+      computeBowLocation(position, heading),
+      heading,
+      rodeRadius
+    )
 
     state.on = true
     configuration.on = true
@@ -1711,15 +1765,133 @@ const load = function (app: PluginServerApp): Plugin {
     })
   }
 
+  // The server's GNSS sensor configuration: from app.sensors when the
+  // server has it, otherwise from the server internals behind the sensors
+  // REST API. undefined when the server has neither.
+  function getGnssConfiguration(
+    server: SensorsServerApp
+  ): GnssConfiguration | undefined {
+    if (typeof server.sensors?.getGnssConfiguration === 'function') {
+      return server.sensors.getGnssConfiguration()
+    }
+    const settings = server.config?.settings
+    if (!settings) {
+      return undefined
+    }
+    return {
+      correction: settings.gnssCorrection ?? 'off',
+      sensors: settings.gnssSensors ?? [],
+      status: server.gnssOffsetCorrector?.getStatus?.()
+    }
+  }
+
+  // Where on the hull navigation.position is, in metres: fromBow aft of the
+  // bow, fromCenter to starboard of the centerline (negative to port). Taken
+  // from the server's GNSS sensor configuration when it has sensors: the
+  // offset of the sensor that is the source of the current position, or the
+  // vessel reference point (half the length overall, on the centerline)
+  // when the server corrects positions to it. Without a sensors
+  // configuration, or when the source matches no sensor,
+  // sensors.gps.fromBow and sensors.gps.fromCenter are used.
+  function getGpsOffset(): GpsOffset | undefined {
+    const finite = (value: unknown): number | undefined =>
+      typeof value === 'number' && Number.isFinite(value) ? value : undefined
+    const legacy = (): GpsOffset | undefined => {
+      const fromBow = finite(app.getSelfPath('sensors.gps.fromBow.value'))
+      if (fromBow === undefined) {
+        return undefined
+      }
+      return {
+        fromBow,
+        fromCenter: finite(app.getSelfPath('sensors.gps.fromCenter.value')) ?? 0
+      }
+    }
+
+    const server = app as unknown as SensorsServerApp
+    const gnss = getGnssConfiguration(server)
+    const sensors = gnss?.sensors
+    if (!gnss || !Array.isArray(sensors) || sensors.length === 0) {
+      return legacy()
+    }
+
+    const position = app.getSelfPath('navigation.position') as
+      | { $source?: string }
+      | undefined
+    const source = position?.$source
+
+    const length = app.getSelfPath('design.length.value') as
+      | { overall?: number }
+      | number
+      | undefined
+    const overall = typeof length === 'number' ? length : length?.overall
+    const referencePoint: GpsOffset | undefined =
+      typeof overall === 'number' && Number.isFinite(overall) && overall > 0
+        ? { fromBow: overall / 2, fromCenter: 0 }
+        : undefined
+
+    if (
+      source &&
+      source.endsWith(CCRP_SOURCE_SUFFIX) &&
+      sensors.some((s) => `${s.sensorId}${CCRP_SOURCE_SUFFIX}` === source)
+    ) {
+      return referencePoint ?? legacy()
+    }
+
+    if (gnss.correction === 'replace') {
+      // The server publishes the offset that matches what it does to the
+      // position, the reference point while correcting and the antenna's
+      // offset when correction is blocked.
+      if (gnss.status?.active && referencePoint !== undefined) {
+        return referencePoint
+      }
+      if (gnss.status === undefined) {
+        return legacy()
+      }
+    }
+
+    if (source) {
+      const canonicalise = (ref: string): string => {
+        try {
+          return server.deltaCache?.canonicaliseSourceRef?.(ref) ?? ref
+        } catch {
+          return ref
+        }
+      }
+      const wanted = canonicalise(source)
+      const sensor = sensors.find(
+        (s) =>
+          !!s.$source &&
+          (s.$source === source || canonicalise(s.$source) === wanted)
+      )
+      const fromBow = finite(sensor?.fromBow)
+      if (fromBow !== undefined) {
+        return { fromBow, fromCenter: finite(sensor?.fromCenter) ?? 0 }
+      }
+    }
+
+    return legacy()
+  }
+
+  // How far the GPS antenna is from the bow, in metres, counting both its
+  // distance aft of the bow and its distance off the centerline.
+  function getGpsDistanceFromBow(): number | undefined {
+    const offset = getGpsOffset()
+    return offset ? Math.hypot(offset.fromBow, offset.fromCenter) : undefined
+  }
+
+  // The bow, on the centerline, from the antenna position: fromBow forward
+  // along the heading and fromCenter across it, to port for an antenna to
+  // starboard.
   function computeBowLocation(position: any, heading?: number): any {
     if (typeof heading != 'undefined') {
-      const gps_dist = app.getSelfPath('sensors.gps.fromBow.value') as
-        | number
-        | undefined
-      //app.debug('gps_dist: ' + gps_dist)
-      if (typeof gps_dist != 'undefined') {
-        position = calcPositionFrom(position, heading, gps_dist)
-        //app.debug('adjusted position by ' + gps_dist)
+      const offset = getGpsOffset()
+      if (offset !== undefined) {
+        const distance = Math.hypot(offset.fromBow, offset.fromCenter)
+        if (distance > 0) {
+          const bearing =
+            heading + Math.atan2(-offset.fromCenter, offset.fromBow)
+          position = calcPositionFrom(position, bearing, distance)
+        }
       }
     }
     return position
@@ -1952,7 +2124,7 @@ const load = function (app: PluginServerApp): Plugin {
       app.debug('depth: ' + depth)
       app.debug('maxRadius: ' + maxRadius)
 
-      const gps_dist = app.getSelfPath('sensors.gps.fromBow.value')
+      const gps_dist = getGpsDistanceFromBow()
       if (typeof gps_dist != 'undefined') {
         maxRadius += gps_dist
       }
